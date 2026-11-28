@@ -4,7 +4,7 @@
   * @file           : main.c
   * @brief          : UART'tan gelen komuta göre 2 GPIO pinini kontrol eder
   ******************************************************************************
-  * İTÜ Rover - Gömülü Sistemler Ödevi, 6. Bölüm
+  * ITU Rover - Gömülü Sistemler Ödevi
   *
   * Kart: NUCLEO-F446RE
   * UART: USART2, 115200 8N1 (PA2 TX, PA3 RX)
@@ -29,6 +29,7 @@
 /* USER CODE BEGIN PD */
 #define CMD_LENGTH      2U             // komut uzunluğu
 #define UART_TIMEOUT_MS 100U           // gönderme zaman aşımı
+#define RX_SIZE         64U            // alım tamponu boyutu
 /* USER CODE END PD */
 
 /* Private variables ---------------------------------------------------------*/
@@ -36,12 +37,13 @@ UART_HandleTypeDef huart2;             // USART2 handle
 
 /* USER CODE BEGIN PV */
 static uint8_t rx_byte;                       // gelen tek byte
+static volatile uint8_t rx_ring[RX_SIZE];     // gelen byte'lar burada birikir
+static volatile uint16_t rx_head = 0;         // interrupt buraya yazar
+static volatile uint16_t rx_tail = 0;         // ana döngü buradan okur
+static volatile uint8_t rx_overflow = 0;      // tampon doldu bayrağı
 static uint8_t rx_buffer[CMD_LENGTH];         // komut tamponu
-static volatile uint8_t rx_index = 0;         // tampondaki karakter sayısı
+static uint8_t rx_index = 0;                  // tampondaki karakter sayısı
 static uint8_t command[CMD_LENGTH];           // işlenecek komut
-static volatile uint8_t command_ready = 0;    // yeni komut geldi bayrağı
-static volatile uint8_t error_invalid = 0;    // geçersiz karakter bayrağı
-static volatile uint8_t error_incomplete = 0; // eksik komut bayrağı
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -53,6 +55,7 @@ static void UART_SendString(const char *text);
 static void Apply_PinCommand(GPIO_TypeDef *port, uint16_t pin, uint8_t c);
 static const char *Command_ToText(uint8_t c);
 static void Process_Command(void);
+static void Parse_Byte(uint8_t c);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -120,6 +123,40 @@ static void Process_Command(void)
   UART_SendString(reply);
 }
 
+// Tampondan gelen her byte'ı işler
+static void Parse_Byte(uint8_t c)
+{
+  if ((c >= '0') && (c <= '2'))                       // geçerli karakter
+  {
+    rx_buffer[rx_index] = c;                          // tampona ekle
+    rx_index++;
+    if (rx_index >= CMD_LENGTH)                       // 2 karakter tamamlandı
+    {
+      command[0] = rx_buffer[0];                      // komutu kopyala
+      command[1] = rx_buffer[1];
+      rx_index = 0;
+      Process_Command();                              // pinlere uygula
+    }
+  }
+  else if ((c == '\r') || (c == '\n'))                // enter
+  {
+    if (rx_index != 0)                                // yarım komut varsa hata
+    {
+      rx_index = 0;
+      UART_SendString("\r\nHATA: Komut 2 karakter olmalidir (ornek: 21).\r\n> ");
+    }
+  }
+  else if (c == ' ')
+  {
+    // boşlukları atla
+  }
+  else                                                // geçersiz karakter
+  {
+    rx_index = 0;
+    UART_SendString("\r\nHATA: Sadece 0, 1 ve 2 karakterleri gecerlidir.\r\n> ");
+  }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -162,22 +199,18 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    if (command_ready)                 // komut geldiyse işle
+    while (rx_tail != rx_head)         // okunmamış byte varsa
     {
-      Process_Command();
-      command_ready = 0;
+      uint8_t c = rx_ring[rx_tail];    // sıradaki byte
+      rx_tail = (rx_tail + 1U) % RX_SIZE;
+      Parse_Byte(c);
     }
 
-    if (error_invalid)                 // 0, 1, 2 dışında karakter geldi
+    if (rx_overflow)                   // tampon dolduysa
     {
-      error_invalid = 0;
-      UART_SendString("\r\nHATA: Sadece 0, 1 ve 2 karakterleri gecerlidir.\r\n> ");
-    }
-
-    if (error_incomplete)              // tek karakter gelip enter basıldı
-    {
-      error_incomplete = 0;
-      UART_SendString("\r\nHATA: Komut 2 karakter olmalidir (ornek: 21).\r\n> ");
+      rx_overflow = 0;
+      rx_index = 0;
+      UART_SendString("\r\nHATA: Tampon doldu, komutlar kayboldu.\r\n> ");
     }
     /* USER CODE END WHILE */
 
@@ -202,7 +235,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;                       // PLL aç
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;               // PLL girişi HSI
   RCC_OscInitStruct.PLL.PLLM = 16;                                   // 16 / 16 = 1 MHz
   RCC_OscInitStruct.PLL.PLLN = 336;                                  // 1 * 336 = 336 MHz
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;                        // 336 / 4 = 84 MHz
@@ -220,7 +253,7 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;                  // APB1 42 MHz
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;                  // APB2 84 MHz
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) // 84 MHz için 2 wait state
   {
     Error_Handler();
   }
@@ -267,45 +300,23 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-// UART'tan 1 byte gelince çağrılır
+// UART'tan 1 byte gelince çağrılır, byte'ı sadece tampona atar
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART2)
   {
-    if ((rx_byte >= '0') && (rx_byte <= '2'))           // geçerli karakter
+    uint16_t next = (rx_head + 1U) % RX_SIZE;
+    if (next != rx_tail)                              // tampon dolu değilse
     {
-      if (!command_ready)                               // önceki komut işlendiyse al
-      {
-        rx_buffer[rx_index] = rx_byte;
-        rx_index++;
-        if (rx_index >= CMD_LENGTH)                     // 2 karakter tamamlandı
-        {
-          command[0] = rx_buffer[0];
-          command[1] = rx_buffer[1];
-          rx_index = 0;
-          command_ready = 1;
-        }
-      }
+      rx_ring[rx_head] = rx_byte;                     // byte'ı kaydet
+      rx_head = next;
     }
-    else if ((rx_byte == '\r') || (rx_byte == '\n'))    // enter
+    else
     {
-      if (rx_index != 0)                                // yarım komut varsa hata
-      {
-        rx_index = 0;
-        error_incomplete = 1;
-      }
-    }
-    else if (rx_byte == ' ')
-    {
-      // boşlukları atla
-    }
-    else                                                // geçersiz karakter
-    {
-      rx_index = 0;
-      error_invalid = 1;
+      rx_overflow = 1;                                // yer yok, byte kayboldu
     }
 
-    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);          // sonraki byte için tekrar başlat
+    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);        // sonraki byte için tekrar başlat
   }
 }
 
@@ -314,7 +325,6 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART2)
   {
-    rx_index = 0;
     HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
   }
 }
